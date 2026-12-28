@@ -6,7 +6,7 @@ author:
 date: 2026-11-19
 ---
 
-# RFC0000: Platform-agnostic React Native core
+# RFC1037: Platform-agnostic React Native core
 
 ## Summary
 
