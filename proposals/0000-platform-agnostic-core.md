@@ -10,88 +10,57 @@ date: 2026-11-19
 
 ## Summary
 
-React Native core should only contain shared C++ code. Today, iOS and Android are wired directly into it: their implementations live inside ReactCommon, they're picked by build logic that only knows about those two platforms, and shared code checks which of them it's being compiled for. Every other platform (macOS, Windows, Vega, HarmonyOS, tvOS) has to patch our files to plug in, then spend weeks re-merging those patches every release.
+A platform that resolves a color differently shouldn't have to replace React Native's graphics library. A platform with different scroll defaults shouldn't have to maintain its own `ScrollView`. Both are hard to do today because shared code makes decisions on behalf of iOS and Android.
 
-**We propose that core define one clear interface that every platform implements, iOS and Android included, and that platform code moves behind it one library at a time.** Core declares what a platform has to provide but implements none of it. Once that boundary holds, the code can sit in separate workspace packages (`react-native-core`, `react-native-ios`, and `react-native-android`) that the existing `react-native` package composes and re-exports, so it looks and behaves exactly the same to existing users. **We are _not_ proposing that we move iOS or Android out of the monorepo or change any public API (for now).**
+**We propose that each library define the parts a platform can supply, with iOS and Android using the same interfaces as everyone else.** Keep shared behavior in React Native. Let a platform reuse an implementation or provide its own from its own repo. Start with one component at a time, including the JS and types we need to prove the interface works. Move the code once we know who owns it.
+
+The existing `react-native` package continues to compose and ship those pieces. We aren't moving iOS or Android out of the monorepo or asking apps to change their imports.
 
 This RFC also writes down how the work gets reviewed and who owns what: on GitHub, with pull requests routed to experts by the CODEOWNERS file we already have, core maintainers accountable for the shared contract and platform maintainers in control of their own implementations. See [Ownership and review](#ownership-and-review).
 
 ## Basic example
 
-Here's one host point, platform colors, end to end. The graphics library declares what it needs from the host right next to the code that uses it:
+Suppose your platform has a system color called `accent`. You want to look it up with your SDK, but you don't need a different representation for colors. What should you have to write?
+
+The graphics library already knows how to parse shared inputs. It can ask the host to resolve a platform color through one function. Here's the declaration [proposed for sharing across platforms](https://github.com/react/react-native/pull/61246), in the `facebook::react` namespace:
 
 ```cpp
-// react-native-core/ReactCommon/react/renderer/graphics/HostColor.h
-#include <react/renderer/graphics/HostColorBindings.h> // provided by the platform
-
-namespace facebook::react {
-template <typename T>
-concept HostColor = std::regular<T> && requires(const T& color, ColorComponents components) {
-  { hostplatform::graphics::colorFromComponents(components) } -> std::same_as<T>;
-  { hostplatform::graphics::colorComponentsFromColor(color) } -> std::same_as<ColorComponents>;
-};
-
-static_assert(HostColor<hostplatform::graphics::Color>,
-    "graphics.HostColor: Color must convert to and from ColorComponents");
-} // namespace facebook::react
+SharedColor parsePlatformColor(
+    const ContextContainer &contextContainer,
+    int32_t surfaceId,
+    const RawValue &value);
 ```
 
-Android and iOS bind exactly the code they use today, so nothing changes for them, or for the apps and libraries built on them, when the point lands:
+The platform implements that function in a source file it owns and includes it in its build instead of the stock parser. That's the integration we're proposing. It shouldn't have to copy the declaration, replace `Color` or `Float`, or edit a list of platforms in React Native. The existing Android and iOS builds keep selecting their own parsers.
 
-```cpp
-// react-native-android/hostplatform/react/renderer/graphics/HostColorBindings.h
-#include <react/renderer/graphics/android/AndroidColor.h> // today's Android color code
-namespace facebook::react::hostplatform::graphics {
-using Color = android::Color;
-using android::colorFromComponents;
-using android::colorComponentsFromColor;
-} // namespace facebook::react::hostplatform::graphics
-```
+Run the same consumer with both implementations. A shared numeric color should work in both. A name that only the new host knows should resolve only there. Make its parser return the wrong color and the test should fail even though everything still compiles. That last check tells us more than a successful link does.
 
-An out-of-tree platform can implement the point on its own, or reuse another platform's implementation and only override what's different:
-
-```cpp
-// react-native-windows: an independent implementation
-namespace facebook::react::hostplatform::graphics {
-using Color = windows::Color;
-using windows::colorFromComponents;
-using windows::colorComponentsFromColor;
-} // namespace facebook::react::hostplatform::graphics
-
-// react-native-macos: derived from the Apple implementation
-#include <react/renderer/graphics/apple/AppleColorBindings.h>
-// Color and its conversions come from apple/. macOS only binds the point where
-// it actually differs (resolving named system colors) in its own header.
-```
-
-Nothing in core changes to add either platform. If a binding is missing or doesn't satisfy the concept, the build fails with a message that names `graphics.HostColor`. There's no fallback: the headless host that Fantom runs on has its own binding for tests, but no production build ever picks it up. The point also gets one row in the contract index, so a new platform can find it without reading the graphics library. (Names here are illustrative.)
+Changing the representation of `Color` is a different request. `SharedColor` stores a `Color` by value, so everything that exchanges one has to agree on its layout. A platform can't change that header and keep using a binary compiled against the other definition.
 
 ## Motivation
 
 ReactCommon is supposed to be our shared, cross-platform C++, but in practice a lot of platform code lives there too. As of writing, ReactCommon has 82 files under `platform/ios/` folders, 49 under `platform/android/`, and 62 Objective-C++ files. That includes the entire Apple bridgeless host (`RCTHost`, `RCTInstance`) and the Objective-C TurboModule bridge. Outside of ReactCommon, `Libraries/` mixes our JS with 73 Objective-C files and 14 podspecs.
 
-The way we pick a platform doesn't help. Core includes about 20 headers it doesn't own, like `HostPlatformViewProps.h`, and relies on whichever `platform/<os>/` folder comes first on the include path to provide them. That selection is written three separate times: CMake's `react_native_android_selector` (which is literally "Android, or else the fallback"), hardcoded `platform/ios` header search paths in the podspecs, and, at Meta, a BUCK `select()` with one arm per platform. Nothing lists these headers or checks that a platform provides them, so a platform that forgets one quietly gets the fallback. Shared code also checks the platform directly. 55 files gate behavior on `RN_SERIALIZABLE_STATE`, which only Android defines, and more than 30 others check `ANDROID`.
+Today we often select a header such as `HostPlatformViewProps.h` by adding a `platform/<os>/` directory to the include path. CMake, podspecs and Buck express that choice differently. If the wrong header happens to compile, we may only find out when a consumer runs. Shared code also checks `ANDROID` and `RN_SERIALIZABLE_STATE` directly. Some of those checks choose behavior. Others affect the shape of a class. We can't safely change them all the same way.
 
-JS and codegen have the same problem. Out-of-tree platforms plug into Metro by redirecting every `react-native` import to their own package, which only works if that package carries a full copy of our JS. Shared JS has 267 `Platform.OS` checks against `'ios'` or `'android'` and 25 `.ios.js`/`.android.js` files, and codegen hardcodes `supportedPlatforms = ['android', 'ios']`.
-
-Put all of this together and there's nowhere for an out-of-tree platform to put its code except inside our files. react-native-macos carries its macOS support as patches inside our `platform/ios/` files, and react-native-tvos maintains a full fork of the repo. These teams spend months on merge conflicts that a clear boundary would turn into compile errors.
+The JS problem isn't confined to `.ios.js` and `.android.js`. An out-of-tree platform can end up copying a shared component to change one conditional inside it, then have to merge unrelated changes every release. The conditional may point to a missing interface, a bug we should fix once, or a useful default we should share. We need to distinguish those before we move the file.
 
 ## Detailed design
 
-Each library in core declares the host points it needs next to the code that uses them, one index lists every point, and platforms implement them from their own packages. iOS and Android go through the exact same interface as any out-of-tree platform. If either of them needs something new from core, it goes into the interface and every platform gets it.
+A host point is the part of a library that a platform can implement. Declare it next to the caller. Document the inputs, result, units, threading and behavior when it's absent, as applicable. Link an existing implementation and the library's own tests. If a platform can use the shared behavior, it shouldn't have to write a forwarding implementation.
 
-Two rules keep the boundary clean. First, core contains shared C++ and interfaces only: no Objective-C, Java, Kotlin, or JNI, and no default implementations of anything a platform provides. Portable implementations that several hosts want to reuse (most of today's `platform/cxx`) live in a separate target that a platform has to pick by name, so they stay reusable without turning back into a silent fallback. Second, core can branch on the OS or compiler for portability (`oscompat/`, the Windows export macros in `jsi.h`), but never on which React Native platform it's being built for.
+The shared native target owns portable C++ and interfaces. Platform targets own SDK calls, including Objective-C, Java, Kotlin and JNI. A compiler workaround or an OS portability fix doesn't need to become a React Native platform API. Nor do we need to turn a rollout flag into a permanent requirement for every host.
 
-`ReactCxxPlatform/` is the host we use for testing: it's what Fantom runs on, and CODEOWNERS routes it to the testing maintainers. It stays that way. Fantom is the controlled bench where core's contract tests run, but core doesn't depend on it, nothing else depends on it, and it's never a provider that a production build can fall back to. If a piece of it turns out to be portable code a real host needs (an HTTP client interface, say), that piece moves on its own, in its own reviewed change, once a production host actually needs it. Platform code that ended up in there moves to its platform, which is already happening for Android's resource loading in [react/react-native#60918](https://github.com/react/react-native/pull/60918).
+`ReactCxxPlatform/` remains the test host for Fantom. Shared JS and Fabric tests can run there. Production targets don't depend on it or pick up its implementations as defaults. Running a test on Fantom doesn't exercise a second platform's SDK, package or native implementation.
 
 ### Package layout
 
-All of these start as private workspace packages. They aren't published to npm: their contents ship bundled inside the `react-native` package, not as unpublished npm dependencies. Whether any of them is ever published on its own is a separate decision (see [Unresolved questions](#unresolved-questions)).
+Here's the layout we're working toward, not a prerequisite for trying the first interface. New workspaces start private. Their contents ship bundled inside `react-native`, not as unpublished npm dependencies. Whether any needs to be published on its own is a [separate decision](#unresolved-questions).
 
 - `packages/`
   - `react-native/`
     - `index.js`, `index.js.flow`, `ReactNativeApi.d.ts` Public JS API + composition
-    - `Libraries/`, `src/` Shared JS primitives (Phase 2 moves platform JS out)
+    - `Libraries/`, `src/` Shared components and JS behavior
     - `scripts/react_native_pods.rb` Shim to react-native-ios
     - `ReactCxxPlatform/` Test host for Fantom, stays where it is (see above)
     - `package.json` Bundles core/ios/android into the published package
@@ -99,29 +68,26 @@ All of these start as private workspace packages. They aren't published to npm: 
     - `ReactCommon/` Today's ReactCommon without the `platform/<os>/` dirs
       - `react/**/Host*.h` Each library's host points, next to the code that uses them
     - `portable/` Portable implementations a platform selects by name (today's `platform/cxx`)
-    - `contract/` The index!
-      - `CONTRACT.md` Human-readable list of every point, generated
-      - `contract.json` Machine-readable version, generated from per-library records
     - `cmake/` `react-native-core-config.cmake`
-    - `CMakeLists.txt` Canonical, platform-neutral build
+    - `CMakeLists.txt` CMake targets
     - `package.json`
-  - `react-native-ios/` Apple platform
+  - `react-native-ios/` iOS implementation and reusable Apple code
     - `hostplatform/` Bindings + iOS implementations of host points
     - `React/`, `ReactApple/` From react-native/ (+ Apple-only code from ReactCommon)
     - `Libraries/` Native iOS modules from `react-native/Libraries/*`
-    - `js/` (Phase 2) iOS implementations of JS host points
-    - `codegen/` (Phase 2) Objective-C++ generators
+    - `js/` iOS implementations where needed
+    - `codegen/` Platform-specific generators, if needed
     - `*.podspec`, `Package.swift`, `third-party-podspecs/`, `scripts/`
-    - `package.json` Platform manifest (`reactNative.platform`)
+    - `package.json`
   - `react-native-android/` Android platform
     - `hostplatform/` Bindings + Android implementations of host points
     - `ReactAndroid/` As today: `src/main/java`, `src/main/jni`, `cmake-utils`
-    - `js/` (Phase 2) Android implementations of JS host points
-    - `codegen/` (Phase 2) Java/JNI generators
+    - `js/` Android implementations where needed
+    - `codegen/` Platform-specific generators, if needed
     - `build.gradle.kts`, `settings.gradle.kts`, `gradle/`
-    - `package.json` Platform manifest (`reactNative.platform`)
+    - `package.json`
 
-An out-of-tree platform has the same shape as `react-native-ios` or `react-native-android`: a `hostplatform/` directory with its bindings and implementations, its own native code, optional `js/` and `codegen/` directories, and a manifest entry in `package.json`.
+An out-of-tree platform keeps its own name, repository, build tools and release schedule. It needs to implement only the points it uses and can't reuse. The directories above aren't a required package template.
 
 ### What moves where
 
@@ -137,7 +103,6 @@ Shared headers keep their include paths, so `#include <react/renderer/...>` does
 | `ReactCommon/react/nativemodule/core/platform/ios/**` | `react-native-ios/ReactApple/NativeModule/**` |
 | `ReactCommon/react/nativemodule/core/platform/android/**` | `react-native-android/ReactAndroid/src/main/jni/**` |
 | `ReactCxxPlatform/` | Stays put as the test host |
-| Android-only code in `ReactCxxPlatform/` (JNI helpers, resource loading) | `ReactAndroid/` (in progress in [#60918](https://github.com/react/react-native/pull/60918)) |
 | `React/`, `ReactApple/`, native code in `Libraries/*/` | `react-native-ios/` |
 | `ReactAndroid/`, Gradle files | `react-native-android/` |
 
@@ -163,67 +128,50 @@ using ViewEventEmitter = HostPlatformViewEventEmitter;
 
 If a platform's `ViewProps` doesn't derive from `BaseViewProps`, or a binding is missing, it fails to compile with a message that names the point. A platform that's happy with core's base types just aliases them, which is effectively what iOS does for view props today. Because each library only includes the bindings it uses, text doesn't pull in image, and a platform that doesn't ship a library doesn't have to bind its points. We'd rather not have one big header that declares everything up front: every library would end up including every other library's points.
 
-**Functions.** Small utilities like `parsePlatformColor`, `LowPriorityExecutor`, and `RuntimeExecutorSyncUIThreadUtils` are declared in the library that uses them and defined by the platform. A missing one is a link error.
+**Functions.** A small operation like `parsePlatformColor` needs a declaration and a definition. A missing definition may only show up when an executable links or loads. Run a consumer as well as building the library. [The shared runtime executor declarations](https://github.com/react/react-native/pull/61206) are an example of keeping existing includes working while sharing a declaration.
 
-**Services.** Bigger subsystems like `TextLayoutManager`, `ImageManager`, and networking become abstract interfaces that the platform registers at startup through `ContextContainer`. These calls already cost far more than a virtual dispatch, so there's no meaningful overhead.
+**Services.** Use an existing service interface when the host owns state, lifetime or a resource, as with an image manager. Don't require startup registration for a constant or a function.
 
-Shared code that checks for Android today (`RN_SERIALIZABLE_STATE`, `ANDROID`) gets a typed point in the library that needs it instead of a global flag. State serialization, for example, becomes something the platform's state type implements and the consuming library checks, so a platform that doesn't serialize state just doesn't implement it. Android keeps defining `RN_SERIALIZABLE_STATE` for the libraries that read it today until the compatibility policy says otherwise. A lint keeps new platform checks out of core. TextInput also needs a shared base. iOS and Android currently define two unrelated components (`iostextinput` and `androidtextinput`), so core gains a `TextInputProps`/`TextInputState` pair that both extend.
+A compile-time check can catch a missing method. It can't tell us whether a channel is in the right units or whether we can call into a UI framework from the current thread. That's what the tests next to the interface are for. Keep existing serialization definitions and type layouts until their consumers can migrate safely. Moving a field into a base class, for instance, can change the type of a pointer to that member even if the layout looks identical.
 
-Platforms can build on each other, but they have to say so, like react-native-macos does in the [basic example](#basic-example): it includes the Apple bindings, overrides the handful of points that differ, and registers the Apple services wherever they work as-is. A platform like Windows that doesn't build on anyone binds everything itself.
-
-Every point has one entry in the index, `CONTRACT.md` and `contract.json`, generated from records that live with each library: its name, the owning library (and so its CODEOWNERS team), the interface version it was added in, units and threading, what happens when it's missing, and which tests cover it. The index is how a new platform finds everything it has to provide. It isn't a header anyone includes.
-
-Core defines `RN_HOST_PLATFORM_INTERFACE_VERSION` and platforms declare which versions they support. Points are additive by default. Changing or removing one means shipping the new version next to the old one behind an adapter, for an overlap window agreed in review that's long enough for platforms that trail upstream by a few releases. A supported version range describes source compatibility; it doesn't promise that a binary built against one release loads with another. Contract tests run on Fantom as a controlled bench in core's CI, and any platform can run the same tests against its own host in its own CI.
+Changes are additive by default. When a supported interface needs to change, keep the old and new paths working together for a window agreed in review. Explain the supported releases and how to migrate. Source compatibility doesn't promise binary compatibility.
 
 One thing worth calling out: because types are compile-time, core is always built against a platform. There's no platform-independent core binary, but that's true today too.
 
 ### Build integration
 
-Each build system gets one hook in core, and every platform uses it the same way. In CMake, a platform exports a `ReactNative::HostPlatform` target that provides its bindings headers and implementation library, and core is configured against it. That replaces `react_native_android_selector`. Gradle passes Android's target into the same CMake, so the published `react-android` artifact doesn't change. CocoaPods and SwiftPM get the bindings folder from react-native-ios instead of per-component `platform/ios` search paths, and at Meta, BUCK targets depend on one `hostplatform` alias instead of a `select()` per platform.
+The builds have to agree on **which code runs**, not on how to describe it. For a given consumer, select one implementation, expose the matching headers and compile definitions, and keep platform-only dependencies out of the shared target. The old build should still work if the app changes nothing.
 
-CocoaPods and SwiftPM have one wrinkle: sources have to live under the pod or package root, so the 52 podspecs that build core's C++ can't just move to react-native-ios. They stay with core's sources during the migration, pulling only the bindings folder from iOS, and leave core once iOS builds it through the prebuilt path.
+- In CMake, let a platform provide a source or a target when configuring the library. Don't compile the stock parser as well and hope link order picks the right one. A flag on an app can't replace code already compiled into a prebuilt library.
+- On Android, check the Gradle build and what an app sees through Prefab in the installed AAR. [Building graphics with the portable `Float.h`](https://github.com/react/react-native/pull/61118) illustrates why the header used to compile the library and the header distributed to consumers are separate checks.
+- On Apple platforms, check the source patterns, exported headers and dependencies in the affected CocoaPods and SwiftPM targets. A file can be in one distribution and missing from the other. Keep the podspecs with the sources they need during a move.
+- At Meta, Buck can build the same consumer under different configurations and test for a forbidden dependency in the configured graph. That check belongs in that build. A platform maintainer should be able to reproduce the behavior from public sources with their own tools.
 
-### Platform manifest
+### Reusing an implementation
 
-Each platform declares itself in its `package.json`. The CLI already finds out-of-tree platforms through `npmPackageName`, so this extends that idea until the CLI, Metro, codegen, and native builds all read the same thing instead of hardcoding `['android', 'ios']`:
+An Apple platform might share CoreGraphics code with iOS but use AppKit instead of UIKit for a particular operation. An Android TV port might reuse Android's native implementation but share directional focus behavior with tvOS. A platform can also provide an implementation from scratch. Reuse follows the library or feature, not a single parent for the entire platform.
 
-```json
-{
-  "name": "react-native-ios",
-  "reactNative": {
-    "platform": {
-      "name": "ios",
-      "extends": null,
-      "variant": "mobile",
-      "hostInterface": ">=1 <2",
-      "hostPlatform": "./hostplatform",
-      "cmake": "./cmake/ReactNativeIOS.cmake",
-      "js": "./js",
-      "codegen": "./codegen/index.js"
-    }
-  }
-}
-```
-
-`name` is the platform's `Platform.OS` value and `variant` is its `Platform.Variant` (more on both in [JS and codegen](#js-and-codegen-phase-2) below). react-native-macos would set `"extends": "react-native-ios"` and `"variant": "desktop"`, which lets it inherit iOS's JS modules and codegen while implementing the `Desktop` APIs.
+Use ordinary dependencies and module resolution first. We don't need a platform manifest, a global registry or a new test runner to agree on what one function does. If two tools need the same information and neither can get it from existing inputs, bring that specific example back for review.
 
 ### Keeping `react-native` the same
 
 `react-native` bundles core, iOS, and Android when it's published, so they always ship at its exact version and release in lockstep from the monorepo. JS imports don't change. `react_native_pods.rb` becomes a shim that forwards to react-native-ios, the Gradle plugin keeps `reactNativeDir` working, and pod names and Maven coordinates stay the same.
 
-The hard part is libraries. Plenty of them hardcode `node_modules/react-native/ReactCommon` or `node_modules/react-native/ReactAndroid` in their podspecs and CMake files. For a few releases, the `react-native` tarball will include those folders at their old paths, generated at publish time, while `react-native doctor` and codegen warn about the old paths and we publish helpers that resolve the new ones.
+Libraries already refer to `node_modules/react-native/ReactCommon` and `node_modules/react-native/ReactAndroid` in their podspecs and CMake files. Keep those paths working in the published tarball while consumers migrate. Test both a clean install and an upgrade. Don't rely on workspace symlinks to make either build work.
 
 ### JS and codegen (Phase 2)
 
-This comes after the native split and follows the same idea. Shared JS imports platform behavior only from `react-native/hostplatform/<Module>`, and the CLI's Metro config resolves that to the platform package's `js/` folder (or the platform it extends). If nothing provides the module, the build fails and names it. This is a generalization of the existing `reactNativePlatformResolver`, which today redirects _all_ of `react-native` to the platform package. Out-of-tree platforms can then stop shipping a copy of our JS, and react-native-windows would ship `js/Image.js` and `js/Platform.js` instead of a fork of `Libraries/`.
+Start in Phase 1 with the JS a component needs to share an implementation. Take `BackHandler`: the order in which listeners run and whether a listener consumed a press can be shared. Where the back press comes from and what happens if nobody handles it belong to the host. [This proposal for sharing the listener logic](https://github.com/react/react-native/pull/61119) illustrates the distinction. Factoring that code out doesn't by itself give an out-of-tree platform a public way to supply the event source.
 
-Doug Lowder's [React Native OOT platform API](https://github.com/react-native-community/discussions-and-proposals/discussions/1009) discussion (#1009) lays out the JS side of this really well, and we'd like this phase to adopt it. Each platform owns its `Platform.OS` value, declared as `name` in its manifest, and that one value feeds the runtime `Platform` module, its native APIs, the bundle URL it sends to Metro, and the build step that embeds its bundle. That means `Platform.OS` stops being a closed list in core. `native` can go away, since it's really just Metro's way of saying "not web", and values like `tvos`, `androidtv`, `vega`, and `visionos` come from the platforms that ship them.
+Metro can resolve a platform-specific module today. The [CLI's out-of-tree resolver](https://github.com/react/react-native/blob/main/packages/community-cli-plugin/src/utils/metroPlatformResolver.js) can also redirect the entire `react-native` package, including subpaths. We'd like a platform to be able to supply just the module it needs. Try that with a real bundle and a documented entry point before introducing a new resolver. A required implementation should fail clearly if it's missing. Use a no-op only where doing nothing is part of the API.
 
-The discussion also proposes `Platform.Variant` (`mobile`, `desktop`, `tv`, `headset`, `web`), which describes the form factor instead of the OS. It sits nicely next to `extends` in the manifest: `extends` says whose code you build on, and `variant` says which family of APIs you implement. APIs that only make sense for one family move into a namespace for that variant, like `TV.FocusGuideView` and `TV.EventHandler`, so react-native-tvos and Vega implement the same `TV` API and react-native-macos and react-native-windows implement the same `Desktop` API. Core JS declares those namespaces and each platform provides them as JS host points. The resolver checks the platform first, then the platforms it extends, then code shared by its variant, so `androidtv` resolves through `androidtv`, `android`, and then `tv`, the same order #1009 suggests for file extensions. Checks in shared JS that are really about form factor, like the 18 uses of `Platform.isTV` and `Platform.isVision`, become `Platform.Variant` checks. And since Metro only pulls in the active platform's `js/` folder, a TV bundle never picks up desktop code, which covers the bundle size concern raised in the discussion.
+**The bundle doesn't pick the app's types.** A TypeScript project often targets several platforms at once. Keep the existing exports and declaration merging working. Check the Flow source, the generated TypeScript API diff and the legacy declarations. A platform-specific extension belongs with the platform that implements it. It doesn't have to become an optional prop on every app's `View`.
 
-The 25 `.ios.js` and `.android.js` files become those modules and move into the iOS and Android packages. APIs like `ToastAndroid` and `ActionSheetIOS` stay exported from `react-native`, with a shared "unavailable" stub for platforms that don't provide them. `Platform.OS` checks in shared JS turn into capability checks or move behind a module, every `Platform.select` gets a `default`, and a lint rule blocks new platform checks.
+**The types don't pick a native implementation either.** A JS prop can be translated to an existing native value. If it needs a new native prop or event, check the schema, generated code and runtime together. Reuse the generators that produce the right output. Moving Java/JNI or Objective-C++ generators, or opening up discovery to new ones, should solve a demonstrated problem with those outputs.
 
-Codegen splits by output language. The schema, parsers, and the C++ and JS generators stay in `react-native-codegen`, while the Objective-C++ generators move to react-native-ios and the Java/JNI generators move to react-native-android. Platforms register their generators through the manifest, codegen discovers platforms from installed manifests instead of `supportedPlatforms`, and macOS reuses iOS's generators through `extends`.
+Doug Lowder's [React Native OOT platform API discussion](https://github.com/react-native-community/discussions-and-proposals/discussions/1009) raises questions about `Platform.OS`, `Platform.Variant` and resolution order. We'd use Phase 2's examples to evaluate those ideas. A TV can reuse Android's native code while sharing a focus API with a TV that doesn't run Android. That doesn't tell us what `Platform.OS` should return, which file Metro should load or which APIs are available. Keep existing `Platform.OS` values working.
+
+**Preserve [`.native` resolution](https://reactnative.dev/docs/platform-specific-code).** An app can import `./TextField` once, share `TextField.native.js` across its React Native builds and use `TextField.web.js` on the web. It can add `TextField.ios.js` for an iOS override without changing the import or copying the shared native implementation. These files describe how the app shares code. They don't declare an OS, a form factor or a list of supported hosts. Adding a host must not change which file an existing build selects.
 
 ## Ownership and review
 
@@ -244,7 +192,7 @@ On pull requests, [CODEOWNERS](https://github.com/react/react-native/blob/main/.
 | `ReactAndroid/` | `@react/native-android` |
 | `React/`, `ReactApple/` | `@react/native-apple` |
 | Build and release scripts, `sdks/` | `@react/native-build-release` |
-| Everything else, including the index | `@react/native-maintainers` |
+| Everything else | `@react/native-maintainers` |
 
 A host point is reviewed by the owners of the library that declares it. CODEOWNERS widens who gets asked for an expert review; it doesn't change who can merge, and core maintainers stay in the loop on every change to the shared contract. When files move into new packages, CODEOWNERS moves with them so the same people keep reviewing the same code. We aren't proposing new teams or new merge rights.
 
@@ -252,14 +200,14 @@ A host point is reviewed by the owners of the library that declares it. CODEOWNE
 
 **Core maintainers are accountable for the shared contract, compatibility, and releases.** They decide what goes into a point, how long an overlap window lasts, and when a change ships.
 
-**Platform maintainers control their implementations.** An out-of-tree platform's bindings, native code, and release schedule are its own: it doesn't need core's sign-off to change its implementation, and core doesn't wait on every platform for unrelated work. The iOS and Android implementations live in react/react-native, so changes to them keep going through the review above. A platform maintainer also doesn't have to port anything to iOS or Android to report a problem: a minimal public C++ contract test or a failing build is enough (a contract test on the proposed Fantom bench, once it exists), and the fix can come from them or from the library's owners.
+**Platform maintainers control their implementations.** An out-of-tree platform owns its code and release schedule. It doesn't need core's sign-off to change its implementation, and core doesn't wait on every platform for unrelated work. Changes to iOS and Android still go through review in react/react-native. A small reproduction from public sources is enough to report a problem with the shared code.
 
 ### Where to file what
 
 | What you found | Example | Where | Who reviews |
 | --- | --- | --- | --- |
 | A portability bug in shared code | Shared code assumes a color fits in an integer | An issue or PR on react/react-native, with a failing test | The library's CODEOWNERS |
-| An extension request (a new point, or a change to one) | A platform needs to supply its own scroll defaults | A discussion here if it changes the shape of the contract, then a PR that adds the point and its index entry | The library's CODEOWNERS, plus core maintainers for the contract |
+| An extension request (a new point, or a change to one) | A platform needs to supply its own scroll defaults | A discussion here if it changes the shape of the contract, then a PR that adds the point and its tests and documentation | The library's CODEOWNERS, plus core maintainers for the contract |
 | A family implementation (code several platforms share) | Apple helpers used by both iOS and macOS | The repo that owns the family: react/react-native for iOS and Android code, otherwise the out-of-tree repo that hosts it | That family's maintainers |
 | A leaf issue (one platform's implementation) | A text measurement bug on Windows | That platform's own repo, like react-native-windows or react-native-macos | That platform's maintainers |
 
@@ -269,19 +217,19 @@ This table says where to file; it isn't automatic routing. Issues still go throu
 
 Say a react-native-windows maintainer finds that shared props parsing assumes a color fits in an integer:
 
-1. They open an issue on react/react-native with a minimal public C++ contract test or a failing build that shows it. Once the Fantom bench this RFC proposes exists, that can be a contract test run with a test binding whose color isn't an integer; that bench and its alternate bindings aren't supported today. Nobody has to build iOS or Android locally.
+1. They open an issue on react/react-native with a small C++ test or a failing build using a color that isn't an integer. Nobody has to port the problem to iOS or Android first.
 2. They send a PR with the test and the fix under `ReactCommon/react/renderer/graphics/`. CODEOWNERS requests review from `@react/native-renderer`, core maintainers see it like any other core change, and CI covers iOS and Android.
-3. If the fix needs a new or changed point, the same PR adds its index entry, and core maintainers review the contract change.
+3. If the fix needs a new or changed point, the same PR documents it with an example and a regression test. Core maintainers review the contract change.
 4. The Windows binding lands in react-native-windows, on Windows' schedule.
 
-[react/react-native#60918](https://github.com/react/react-native/pull/60918) is a small, real example of the boundary at work, and it's still in review as of writing. Android's resource loader and JNI helpers lived in `ReactCxxPlatform/` next to the shared interface and the desktop implementation. The PR moves the Android pieces to `ReactAndroid/`, leaves the interface and desktop implementation where they are, and keeps the helper headers private so the public C++ API doesn't change. CODEOWNERS sends it to the testing and Android owners, and the review happens on the PR.
+[react/react-native#60918](https://github.com/react/react-native/pull/60918) is a useful example of why we shouldn't move files by suffix alone. The shared `ResourceLoader` header and both implementations moved together to `ReactCommon/react/io`. The JNI helper moved to `ReactAndroid`. That kept one target responsible for selecting the implementation, kept `react/io/ResourceLoader.h` working and avoided exporting individual source files across build packages.
 
 Every change toward the boundary should carry the same four things, owned by the upstream owners who review it rather than left to whichever platform hit the problem:
 
 - **Reproduction:** a failing test or build anyone can run from public sources. For #60918, that's a test-host build that shouldn't need anything from Android.
 - **Regression:** that test or build stays in CI, so the problem can't quietly come back.
 - **Migration:** what downstream has to change, ideally nothing. Private headers like the ones in #60918 need no migration; anything public gets a forwarding path for the overlap window.
-- **Rollback:** how to revert just this change. A pure move like #60918 reverts on its own without touching apps.
+- **Rollback:** how to revert the change without reverting unrelated API work or requiring an app change.
 
 ### What this doesn't change
 
@@ -289,7 +237,7 @@ No new merge rights, no review SLAs, and no requirement that any out-of-tree pla
 
 ## Plan of action
 
-The work is split into three phases, each with its own owners. None of the steps break apps, and each one can ship on its own.
+We can do two things at once. We can make one component easier to port without moving it, and we can move a library once we know who owns its implementation. Neither should have to wait for the rest of React Native. Each change should leave apps and libraries working as they did before.
 
 ### Phase 1: Modularize core
 
@@ -299,15 +247,42 @@ The work is split into three phases, each with its own owners. None of the steps
 - **Size:** M (1–4 person-quarters)
 - **Depends on:** Lean Core 2.0 (Stable API), the event loop work (Runtime)
 
-Phase 1 is done when out-of-tree platforms can integrate through published platform extension APIs and a written integration contract, instead of patching core. We get there in small milestones, and none of them move a file until the build already knows how to find it in both places.
+**A platform should be able to change how a component behaves without having to own the component.** It should be able to reuse the JS, type the part it adds and supply the native implementation from its own repo. iOS and Android should use the same interfaces.
 
-1. **Declare the interface in place, one point at a time.** A patch an out-of-tree platform carries today is a useful place to find a point, but never a prerequisite. Declare the point next to the library that uses it, add its index entry and a contract test on the Fantom bench, and have iOS and Android bind exactly the code they use today. Repeat point by point, replacing `RN_SERIALIZABLE_STATE` and the `ANDROID` behavior checks with typed points library by library. Add the lint and CI job that keep new platform checks out of core. No files move. Each point is done when its invariant is documented, an alternate binding runs the same consumer code, a control that breaks the invariant fails, and iOS and Android stay compatible; the step is done when platform headers are only included through checked seams.
-2. **One platform selector.** Replace `react_native_android_selector`, the hardcoded podspec search paths, and the per-platform `select()` arms with a single registry outside ReactCommon that drives every build system. Convert one library at a time and check that each conversion leaves compile commands unchanged. This is done when adding a platform doesn't touch anything in ReactCommon.
-3. **Placeholder packages and CI.** Add `react-native-core`, `react-native-ios`, and `react-native-android` as private, unpublished workspace packages, plus a CI job that builds core against the test host and runs the contract tests on Fantom. Teach build files to accept either the old or the new location for a file, and start tracking moves in `MOVED_PATHS.json`. We're deliberately not bridging old and new paths with symlinks: they aren't reliable on Windows checkouts or in published npm tarballs, and dual-location build files get us the same result.
-4. **First move.** Move a single file, modal's `platform/cxx/ModalHostViewUtils.cpp`, into `react-native-core/portable/` as a pure rename, and confirm that `git log --follow` and blame follow it. This proves the history-preserving path before anything bigger moves.
-5. **Move the rest, one folder at a time.** Each remaining `platform/<os>/` folder moves in its own pure-rename commit: cxx first, then iOS, then Android. After that come `React/`, `ReactApple/`, and the native code in `Libraries/`, then `ReactAndroid/`. Content changes never ride along with a rename, so git's rename detection keeps history intact for everyone rebasing on top. There's no single cutover date for forks: each move is announced ahead of time and listed in `MOVED_PATHS.json`. This is done when core has no Objective-C, Java, or Kotlin and its CI is green against the test host.
-6. **Compose.** Switch `react-native` over to the workspace packages, keep shipping them inside the `react-native` package, and ship the compatibility folders. Before this lands, popular libraries that build against core (Expo and Reanimated both read `RN_SERIALIZABLE_STATE` today) have to build unchanged. Publishing any of the packages on its own is a separate decision, made only once something outside `react-native` needs to consume it.
-7. **Document interface v1.** Once at least one independent platform and one derived platform build against the documented points, freeze `CONTRACT.md` and `contract.json` at v1 and publish the integration contract and participation rules for out-of-tree platforms.
+#### Start with a component
+
+Take `ScrollView`. What should a platform have to implement to change how quickly a scroll slows down?
+
+```jsx
+<ScrollView />
+<ScrollView decelerationRate="normal" />
+<ScrollView decelerationRate="fast" />
+<ScrollView decelerationRate={0.95} />
+```
+
+Today [JS translates the two names](https://github.com/react/react-native/blob/main/packages/react-native/Libraries/Components/ScrollView/processDecelerationRate.js) for iOS and Android. When you leave the prop out, [the native props have their own default](https://github.com/react/react-native/blob/main/packages/react-native/ReactCommon/react/renderer/components/scrollview/BaseScrollViewProps.h). Moving just that default out of shared C++ leaves half the decision in JS. Android also [initializes the rate in its own scroll state](https://github.com/react/react-native/blob/main/packages/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt). Check the rate the view actually uses, not just the number the component sends.
+
+We want the same component to work on a third platform with different rates. Leaving the prop out, setting it to `normal` and removing it after an update should all give that platform's normal rate. `fast` should use its fast rate. A number should pass through. A platform that offers another preset can type it in its own package and translate it to a number. Apps on other platforms shouldn't suddenly see that preset in their types.
+
+#### Work in parallel, one library at a time
+
+1. **Share the behavior that doesn't vary.** For `Pressable`, keep the press lifecycle in one place. Android can provide the ripple without other platforms having to implement an Android drawable. Test the same press sequence with and without feedback. A private helper is useful, but until a port can supply the behavior from its own package, we've only shared code inside React Native.
+2. **Put the prop on the component that owns its meaning.** [Moving `focusable` into `BaseViewProps`](https://github.com/react/react-native/pull/60865) lets hosts share storage and parsing. It doesn't make every view request focus. Check `tabIndex` precedence, existing `ViewProps` and `ViewPropsAndroid` imports, Flow and both the generated and legacy TypeScript declarations. A TV's preferred focus and directional navigation are separate behaviors.
+3. **Let the build pick the implementation.** Start with a function like `parsePlatformColor`. Keep the declaration and caller shared. Build the same consumer with the existing implementation and one that recognizes a color only the new platform knows. A platform changing how it looks up a name shouldn't have to replace the color type. See [Build integration](#build-integration).
+
+These are examples of changes that can ship independently. Bring the three pieces together on one component, like `ScrollView`, before applying the pattern everywhere.
+
+#### Prove the interface before moving the code
+
+1. **Write down what must stay true.** Put the rule, a working implementation and a test next to the library. If shared code assumes every color fits in an integer, fix that assumption once. Don't ask each platform to work around it. A downstream patch is a clue, not a prerequisite for a new API.
+2. **Try another implementation.** Run the same consumer against the stock and alternate implementations. Change the alternate to return the wrong value and show which test fails. Check the missing implementation case too. Once a library supports the point, the next port should change only its own code and build targets. No private imports, edits to `node_modules` or new branches in React Native's build files.
+3. **Check what an app installs.** Build an unchanged app and a library against the packed JS and affected native artifacts, without falling back to a checkout. Check the public headers, types and behavior. A source build alone doesn't tell us what shipped.
+4. **Move one implementation.** Teach the affected builds how to find it at either location, with exactly one copy compiled. Then move it in a separate commit, keep the include and import paths working and try reverting just the move. Repeat by library, keeping its owners and tests with it. Don't move a portable implementation into the test host.
+5. **Compose the packages.** Move shared native code, reusable implementations and platform code into their [respective homes](#package-layout). Keep shipping them together inside `react-native`. Exercise existing library builds, including Expo and Reanimated, before retiring an old path. Publishing the workspaces independently is a separate decision.
+
+**A point is done** when its rule is documented, another implementation runs the same consumer, a deliberately broken one fails for the expected reason and existing iOS and Android users stay compatible. Link the test, the change and the first package that contains it. A working example, a merged PR and a released API answer different questions.
+
+**Phase 1 is done** when the shared native targets no longer own platform SDK implementations, the documented interfaces and package layout ship through `react-native`, and both an independent port and one reusing a family implementation can build from the published inputs without patching core. Start with reference builds we can reproduce from public sources. One successful component doesn't finish the native migration, and a community project doesn't have to switch releases to prove it works.
 
 ### Phase 2: Reconcile cross-platform APIs
 
@@ -316,15 +291,15 @@ Phase 1 is done when out-of-tree platforms can integrate through published platf
 - **Members:** TBD
 - **Size:** M (1–4 person-quarters)
 
-Phase 2 is done when a reference out-of-tree platform passes public keyboard, focus, library, and integration tests against the shared contract.
+Phase 1 asks whether another platform can implement a behavior. **Phase 2 asks what an app or library can rely on across platforms.** We can start answering that for a component as soon as we have two implementations. We don't need to wait for the last native file to move.
 
-1. **Pick the reference platform** and assign owners for keyboard and focus.
-2. **Publish the test plans** for keyboard, focus, and libraries, and extend `conformance/` to cover JS.
-3. **JS host points.** Add the `react-native/hostplatform/<Module>` resolver, move the 25 platform-suffixed files into the platform packages, and add `Platform.select` defaults and the lint, as described in [JS and codegen](#js-and-codegen-phase-2).
-4. **`Platform.OS` and `Platform.Variant`.** Let platforms own their `Platform.OS` value, add `Platform.Variant`, and move form-factor APIs into variant namespaces, following #1009.
-5. **Codegen.** Move the Objective-C++ and Java/JNI generators into their platform packages and switch codegen and Metro to manifest discovery.
+1. **Start with keyboard and focus.** Pick a reference out-of-tree platform and publish examples for focus eligibility, focus requests, keyboard activation, cancellation and disabled controls. Specify which results must agree, which belong to the host, and what happens when a feature isn't supported. Run shared tests where possible and check native interaction on the platform itself.
+2. **Compose features across families.** Try directional focus on two TV platforms that don't share a native implementation. Can they share the API and tests without either one importing the other's SDK? Can a host reuse Android's press feedback without opting into TV focus? Keep additions specific to one platform in that platform's package until there's a shared meaning.
+3. **Follow an app and a library through the toolchain.** Check actual Metro bundles, public Flow and TypeScript consumers and, for values that cross into native code, the generated specs and native behavior. Test upgrades against the previous supported API. Use those examples to decide which changes to [resolution or Codegen](#js-and-codegen-phase-2) are worth making.
 
-This is done when `Libraries/` has no platform-suffixed files or platform checks, codegen has no hardcoded platform list, and the reference platform ships no copy of our JS.
+**Phase 2 is done** when a reference port can use the shared components for those interactions, an app and a library pass the public examples and type checks without copying those components, and unsupported behavior is explicit.
+
+**Keep existing imports working.** Test the same import in a React Native bundle and a web bundle. Each should still select its existing `.native` or `.web` implementation, and a more specific platform override should still win where it does today. This proposal neither deprecates `.native` nor changes resolution precedence. A change to `Platform.OS` or generator discovery needs its own compatibility plan.
 
 ### Phase 3: Platform implementations
 
@@ -347,19 +322,21 @@ This is done when out-of-tree platforms no longer override anything in core's tr
 We'd rather measure what it's like to maintain a platform than count adoption or pull requests. Those depend on each platform's own priorities, so we track them separately. The ones we care about:
 
 - **Owner routing:** PRs on the boundary get the right CODEOWNERS reviewers, and issues reach the right owners at triage, without being bounced around.
-- **Reproduction effort:** a boundary bug can be reproduced from public sources with a minimal C++ contract test or a failing build (on the Fantom bench, once it exists), without building iOS or Android.
-- **Self-service integration:** a new platform can find every point it needs from the index, and the number of core files it has to patch to build trends to zero.
+- **Reproduction effort:** can a maintainer demonstrate the problem from public sources with the library's normal tests, a bundle, a failing build or a small app?
+- **Self-service integration:** after the initial change to a library, can another platform implement that point with no further edits to React Native? Count any private imports, copied components and manual changes to installed packages.
 - **Upgrade cost:** for a platform that has adopted points, the time an upgrade takes and the number of local patches it carries, as reported by that platform's maintainers.
 
 ## Drawbacks
 
-The biggest cost is moving files. Out-of-tree forks and open PRs that touch moved files will need to rebase across those moves. We can soften that by moving one library at a time with announcements ahead of each move, keeping shared include paths the same, publishing a `MOVED_PATHS.json`, keeping the old paths working through the compatibility folders, and using `git mv` so history follows the files. There's no single date when every fork has to switch.
+Moving a file still makes work for open PRs and forks. Announce each move, keep the old paths working and separate the rename from changes to behavior so it's easy to follow history and revert. There's no single date when every fork has to switch.
 
-Dropping defaults means every platform, iOS and Android included, has to spell out every type in its bindings for the libraries it ships, even when it just aliases the base type. That's more boilerplate, but it's kind of the point: forgetting something should be an error. The interface also becomes API, so changing a type means a version bump and a deprecation window, which will slow down some internal refactors.
+An interface we publish becomes something we have to support. A tiny implementation can be cheaper to share as-is than to expose as a new API. Build systems can drift, too. Testing real consumers costs more than checking one list of files, but it catches cases where the right files shipped and the wrong code ran.
 
 ## Alternatives
 
-The closest alternative is keeping defaults in core and letting platforms override them, which is basically today's model written down. It's less work, but platform code stays in core and a missed override silently falls back instead of failing. Templating core on a platform traits type would give us an even stronger boundary, but it's very invasive and would slow compile times considerably. Making everything a runtime interface is cleaner on paper but adds virtual calls and allocations on the props and shadow node hot paths. Moving iOS and Android into their own repos loses atomic cross-platform changes without making the layout any better than separate packages in one repo. One header that declares every point, or a set of global capability flags, would be quicker to write down, but every library would include every other library's points, and the flags would slowly turn back into a list of platform names. Library-local points keep each check next to the code that needs it.
+One registry could describe every platform to every tool. It would also ask every platform author to understand our registry before changing one function, and we'd still have to check what each tool shipped. We'd start with the library's own types, tests and build targets. The tradeoff is that we have to document each point where it's used.
+
+A single traits type for all of core would couple otherwise unrelated libraries. A runtime service for every difference would put extra calls and allocations on hot paths. Separate repositories for iOS and Android would make atomic changes harder without solving either problem.
 
 We could also rename `ReactCommon/` while we're at it. We'd rather not combine a move and a rename since it makes rebasing harder for everyone, and renaming inside core later is cheap.
 
@@ -371,23 +348,23 @@ react-native-windows already keeps its Fabric platform files outside core under 
 
 For app developers, nothing changes. `react-native` keeps its name, its JS API, its pod names, and its Maven coordinates, and it ships the new packages bundled inside it.
 
-Library authors who reference `node_modules/react-native/ReactCommon` or `node_modules/react-native/ReactAndroid` keep working through the compatibility folders for a few releases. `react-native doctor` and codegen warn about the old paths, and we publish Ruby, Gradle, and CMake helpers that resolve the new ones.
+Library authors keep using the old paths during the compatibility window. Announce replacements and the supported release range before removing an old path.
 
-Out-of-tree platforms migrate one host point at a time, if and when they want to. Each point is versioned in `contract.json`, and a point only changes or goes away after an overlap window where both versions are available.
+Out-of-tree platforms migrate one point at a time, if and when they want to. An implementation can stay on the old interface during the agreed overlap window.
 
 ## How we teach this
 
-`CONTRACT.md` doubles as the porting guide, with the test host's bindings as a complete worked example, and macOS on the Apple implementation and Windows as examples of derived and independent bindings. On top of that, we'd add a "Build a platform" page on reactnative.dev, a short section in the contributing docs on where to file portability bugs, extension requests, family implementations, and leaf issues, a migration note for library authors on the new path helpers, and release notes for each move that link to `MOVED_PATHS.json`.
+Start the porting guide with a working implementation, the build target that selects it and the test that fails if you remove it. Show a port that implements the operation and another that reuses it. Link to the owning library, explain which behavior is optional and include the upgrade and rollback steps. A maintainer shouldn't need to read this whole RFC to contribute a parser.
 
 ## Unresolved questions
 
-1. Does any of these packages need to be published on its own, and if so, should it be unscoped (`react-native-ios`, a peer of `react-native-windows`) or scoped (`@react-native/ios`, like the rest of the monorepo)? Unscoped names also need an npm availability check.
+1. Does a workspace need to be published on its own, and if so, should it be unscoped (`react-native-ios`, a peer of `react-native-windows`) or scoped (`@react-native/ios`, like the rest of the monorepo)? Unscoped names also need an npm availability check.
 2. Should shared JS stay in `react-native`, or move into core (or its own package) so `react-native` only composes the others?
 3. How long do we keep the compatibility folders around: two releases, or until the next major?
 4. How long should the overlap window for a changed point be, given that some out-of-tree platforms trail upstream by several releases?
 5. Where do Hermes's Apple and Android build pieces in `sdks/` end up?
-6. Should tvOS and visionOS build on react-native-ios the same way macOS does, so react-native-tvos no longer needs a full fork?
-7. Where does JS shared by a whole variant live, for example a `TV` implementation that works for both tvOS and Vega: in `react-native`, or in a variant package like `react-native-tv`?
+6. Which Apple implementations can tvOS, visionOS and macOS safely share with iOS, and which require their own SDK or UI framework?
+7. Where should JS shared across families live, for example directional focus used by two TV platforms? What public entry point would let either one supply just that behavior?
 8. When a portable implementation in `react-native-core/portable/` picks up more than one production user, does it stay there or move somewhere with its own owners?
 
 _File counts are approximate and were taken from `packages/react-native` in November 2026._
