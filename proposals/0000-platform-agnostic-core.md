@@ -49,6 +49,8 @@ The JS problem isn't confined to `.ios.js` and `.android.js`. An out-of-tree pla
 
 A host point is the part of a library that a platform can implement. Declare it next to the caller. Document the inputs, result, units, threading and behavior when it's absent, as applicable. Link an existing implementation and the library's own tests. If a platform can use the shared behavior, it shouldn't have to write a forwarding implementation.
 
+**What if the host supplies nothing?** A required operation must have an implementation. Name the missing operation when the build or bundle fails. A host can select a portable implementation if it already does the right thing. For an optional feature, document what the caller observes without it and test that case. An absent implementation isn't permission to silently ignore a required operation.
+
 The shared native target owns portable C++ and interfaces. Platform targets own SDK calls, including Objective-C, Java, Kotlin and JNI. A compiler workaround or an OS portability fix doesn't need to become a React Native platform API. Nor do we need to turn a rollout flag into a permanent requirement for every host.
 
 `ReactCxxPlatform/` remains the test host for Fantom. Shared JS and Fabric tests can run there. Production targets don't depend on it or pick up its implementations as defaults. Running a test on Fantom doesn't exercise a second platform's SDK, package or native implementation.
@@ -142,6 +144,10 @@ One thing worth calling out: because types are compile-time, core is always buil
 
 The builds have to agree on **which code runs**, not on how to describe it. For a given consumer, select one implementation, expose the matching headers and compile definitions, and keep platform-only dependencies out of the shared target. The old build should still work if the app changes nothing.
 
+**Check what ran.** Record the source revision or prebuilt artifact the app used. For the [color example](#basic-example), try a name only the alternate parser recognizes. It should resolve in that build and not in the stock build. Switch back and run the same test again. If the result never changes, a passing build tells us very little.
+
+A build that requests a different implementation must not silently use the stock binary. If the selected headers and binary are incompatible, stop the build and name the conflicting inputs. When switching revisions, make sure the test executable was built from the same inputs as the code under test.
+
 - In CMake, let a platform provide a source or a target when configuring the library. Don't compile the stock parser as well and hope link order picks the right one. A flag on an app can't replace code already compiled into a prebuilt library.
 - On Android, check the Gradle build and what an app sees through Prefab in the installed AAR. [Building graphics with the portable `Float.h`](https://github.com/react/react-native/pull/61118) illustrates why the header used to compile the library and the header distributed to consumers are separate checks.
 - On Apple platforms, check the source patterns, exported headers and dependencies in the affected CocoaPods and SwiftPM targets. A file can be in one distribution and missing from the other. Keep the podspecs with the sources they need during a move.
@@ -149,7 +155,11 @@ The builds have to agree on **which code runs**, not on how to describe it. For 
 
 ### Reusing an implementation
 
-An Apple platform might share CoreGraphics code with iOS but use AppKit instead of UIKit for a particular operation. An Android TV port might reuse Android's native implementation but share directional focus behavior with tvOS. A platform can also provide an implementation from scratch. Reuse follows the library or feature, not a single parent for the entire platform.
+Reuse follows a library or a feature, not a single parent for the whole platform. An Android TV port can reuse Android's native code and share directional focus behavior with tvOS. A port can also implement either behavior from scratch.
+
+On Apple platforms, the package layout above puts `ReactApple/` in `react-native-ios`. That doesn't mean a macOS app should have to build UIKit. Keep reusable Foundation and CoreGraphics code in Apple targets that both platforms can depend on. The Apple maintainers in react/react-native own those targets and review changes with the affected platform maintainers. Each platform owns its UI framework calls and tests.
+
+Consider a Save button that the app disables while a request is in flight. Someone using VoiceOver should be able to tell when the button is unavailable and when they can use it again. iOS and macOS can share the rule for when the button is disabled. UIKit exposes that state through accessibility traits, while AppKit exposes it through the element's enabled state. Test both transitions on each platform.
 
 Use ordinary dependencies and module resolution first. We don't need a platform manifest, a global registry or a new test runner to agree on what one function does. If two tools need the same information and neither can get it from existing inputs, bring that specific example back for review.
 
@@ -171,7 +181,7 @@ Metro can resolve a platform-specific module today. The [CLI's out-of-tree resol
 
 Doug Lowder's [React Native OOT platform API discussion](https://github.com/react-native-community/discussions-and-proposals/discussions/1009) raises questions about `Platform.OS`, `Platform.Variant` and resolution order. We'd use Phase 2's examples to evaluate those ideas. A TV can reuse Android's native code while sharing a focus API with a TV that doesn't run Android. That doesn't tell us what `Platform.OS` should return, which file Metro should load or which APIs are available. Keep existing `Platform.OS` values working.
 
-**Preserve [`.native` resolution](https://reactnative.dev/docs/platform-specific-code).** An app can import `./TextField` once, share `TextField.native.js` across its React Native builds and use `TextField.web.js` on the web. It can add `TextField.ios.js` for an iOS override without changing the import or copying the shared native implementation. These files describe how the app shares code. They don't declare an OS, a form factor or a list of supported hosts. Adding a host must not change which file an existing build selects.
+**Preserve [`.native` resolution](https://reactnative.dev/docs/platform-specific-code).** This proposal neither deprecates `.native` nor changes resolution precedence. If a library ships `Button.native.js` and `Button.ios.js`, the same `./Button` import should still select `Button.ios.js` on iOS and `Button.native.js` on Android after the package split.
 
 ## Ownership and review
 
@@ -262,22 +272,28 @@ Take `ScrollView`. What should a platform have to implement to change how quickl
 
 Today [JS translates the two names](https://github.com/react/react-native/blob/main/packages/react-native/Libraries/Components/ScrollView/processDecelerationRate.js) for iOS and Android. When you leave the prop out, [the native props have their own default](https://github.com/react/react-native/blob/main/packages/react-native/ReactCommon/react/renderer/components/scrollview/BaseScrollViewProps.h). Moving just that default out of shared C++ leaves half the decision in JS. Android also [initializes the rate in its own scroll state](https://github.com/react/react-native/blob/main/packages/react-native/ReactAndroid/src/main/java/com/facebook/react/views/scroll/ReactScrollViewHelper.kt). Check the rate the view actually uses, not just the number the component sends.
 
-We want the same component to work on a third platform with different rates. Leaving the prop out, setting it to `normal` and removing it after an update should all give that platform's normal rate. `fast` should use its fast rate. A number should pass through. A platform that offers another preset can type it in its own package and translate it to a number. Apps on other platforms shouldn't suddenly see that preset in their types.
+Try the same component on a third platform with different rates. Leaving the prop out, setting it to `normal` and removing it after an update should all give that host's normal rate. `fast` should use its fast rate. A number should pass through. A platform that offers another preset can type it in its own package and translate it to a number. Apps on other platforms shouldn't see that preset in their types.
+
+What if the OS controls scrolling and doesn't let the app set a rate? The platform can document that the prop has no effect there. Test that setting and clearing it leaves system scrolling alone. That's different from a platform that supports `fast` but silently drops it because the JS helper doesn't recognize the platform.
 
 #### Work in parallel, one library at a time
 
 1. **Share the behavior that doesn't vary.** For `Pressable`, keep the press lifecycle in one place. Android can provide the ripple without other platforms having to implement an Android drawable. Test the same press sequence with and without feedback. A private helper is useful, but until a port can supply the behavior from its own package, we've only shared code inside React Native.
 2. **Put the prop on the component that owns its meaning.** [Moving `focusable` into `BaseViewProps`](https://github.com/react/react-native/pull/60865) lets hosts share storage and parsing. It doesn't make every view request focus. Check `tabIndex` precedence, existing `ViewProps` and `ViewPropsAndroid` imports, Flow and both the generated and legacy TypeScript declarations. A TV's preferred focus and directional navigation are separate behaviors.
 3. **Let the build pick the implementation.** Start with a function like `parsePlatformColor`. Keep the declaration and caller shared. Build the same consumer with the existing implementation and one that recognizes a color only the new platform knows. A platform changing how it looks up a name shouldn't have to replace the color type. See [Build integration](#build-integration).
+4. **Share code within a platform family.** Start with one update in `RCTViewComponentView`. Can iOS and macOS [share the behavior](#reusing-an-implementation) without either one copying the view?
 
-These are examples of changes that can ship independently. Bring the three pieces together on one component, like `ScrollView`, before applying the pattern everywhere.
+These changes can ship independently. Bring the JS, types and native implementation together on one component, like `ScrollView`, before applying the pattern everywhere.
 
 #### Prove the interface before moving the code
 
 1. **Write down what must stay true.** Put the rule, a working implementation and a test next to the library. If shared code assumes every color fits in an integer, fix that assumption once. Don't ask each platform to work around it. A downstream patch is a clue, not a prerequisite for a new API.
 2. **Try another implementation.** Run the same consumer against the stock and alternate implementations. Change the alternate to return the wrong value and show which test fails. Check the missing implementation case too. Once a library supports the point, the next port should change only its own code and build targets. No private imports, edits to `node_modules` or new branches in React Native's build files.
-3. **Check what an app installs.** Build an unchanged app and a library against the packed JS and affected native artifacts, without falling back to a checkout. Check the public headers, types and behavior. A source build alone doesn't tell us what shipped.
-4. **Move one implementation.** Teach the affected builds how to find it at either location, with exactly one copy compiled. Then move it in a separate commit, keep the include and import paths working and try reverting just the move. Repeat by library, keeping its owners and tests with it. Don't move a portable implementation into the test host.
+3. **Check the affected builds before the move.** Try the proposed location in a candidate build. Use an unchanged app and native library to check the public headers, types and behavior from the packed JS and installed artifacts, without paths back to a checkout. If a supported build breaks, fix that path before moving the file.
+   - On Apple platforms, check SwiftPM target roots and the static and dynamic linkage modes we support in CocoaPods. Splitting out a headers pod can remove a build dependency cycle while leaving the binaries dependent on each other's symbols.
+   - On Android, build with Gradle and CMake, then compile and link a consumer using only the headers and library exposed through Prefab in the installed AAR.
+   - Check affected Buck targets and supported prebuilt distributions separately. A passing source build doesn't establish what shipped.
+4. **Move one implementation.** Once the builds accept either location, move the file in a separate commit. Check that each build compiles exactly one copy, existing imports and includes still work, and reverting just the move restores the old build. Repeat by library, keeping its owners and tests with it. Don't move a portable implementation into the test host.
 5. **Compose the packages.** Move shared native code, reusable implementations and platform code into their [respective homes](#package-layout). Keep shipping them together inside `react-native`. Exercise existing library builds, including Expo and Reanimated, before retiring an old path. Publishing the workspaces independently is a separate decision.
 
 **A point is done** when its rule is documented, another implementation runs the same consumer, a deliberately broken one fails for the expected reason and existing iOS and Android users stay compatible. Link the test, the change and the first package that contains it. A working example, a merged PR and a released API answer different questions.
@@ -299,7 +315,11 @@ Phase 1 asks whether another platform can implement a behavior. **Phase 2 asks w
 
 **Phase 2 is done** when a reference port can use the shared components for those interactions, an app and a library pass the public examples and type checks without copying those components, and unsupported behavior is explicit.
 
-**Keep existing imports working.** Test the same import in a React Native bundle and a web bundle. Each should still select its existing `.native` or `.web` implementation, and a more specific platform override should still win where it does today. This proposal neither deprecates `.native` nor changes resolution precedence. A change to `Platform.OS` or generator discovery needs its own compatibility plan.
+**Keep existing imports working.** Bundle the same app for iOS and Android before and after moving a module between packages. An app that imports `BackHandler` from `react-native` should still receive back presses on Android. On iOS, adding and removing a listener should still be a no-op. The app shouldn't need to import a platform package directly.
+
+Try a hoisted install and an isolated pnpm install. Start Metro directly with `NODE_PATH` unset as well as through the app's usual script. A module must resolve from the package that declares the dependency, not by accident from the app root. Keep the app's custom resolver working for unrelated imports and check that an image registered by a library renders in the app using the same asset registry. A port shouldn't have to import React Native's private files, even through an alias.
+
+A change to `Platform.OS` or generator discovery needs its own compatibility plan.
 
 ### Phase 3: Platform implementations
 
@@ -324,7 +344,10 @@ We'd rather measure what it's like to maintain a platform than count adoption or
 - **Owner routing:** PRs on the boundary get the right CODEOWNERS reviewers, and issues reach the right owners at triage, without being bounced around.
 - **Reproduction effort:** can a maintainer demonstrate the problem from public sources with the library's normal tests, a bundle, a failing build or a small app?
 - **Self-service integration:** after the initial change to a library, can another platform implement that point with no further edits to React Native? Count any private imports, copied components and manual changes to installed packages.
-- **Upgrade cost:** for a platform that has adopted points, the time an upgrade takes and the number of local patches it carries, as reported by that platform's maintainers.
+- **Upgrade cost:** replay a platform upgrade between two named revisions. Record the conflicts, manual edits, patches still carried and time to a running app. Compare like upgrades over the same revisions.
+- **Upgrade correctness:** can you upgrade React Native without changing your app and still open the same screens and use the same features? Run the same checks before and after the upgrade, both on the platform sharing an implementation and on the platform adopting it. Track regressions separately from existing bugs and gaps in support for new features.
+
+  Consider a screen with a bordered `View`. In a React Native for Windows upgrade test, the Windows package supplied an older copy of `BaseViewProps.cpp`, the file that reads `View` props. It compiled without warnings, but our native test crashed before it could render the first view because the copy left new prop names unset. Adding the missing names stopped the crash. With `borderInlineWidth: 10`, though, layout reserved 10 points on each side while the renderer received a width of zero. In an app, that would leave a gap where the border should be. Using the updated file from `react-native` fixed both problems. A platform that customizes one prop shouldn't have to maintain the code for every other prop on `View`.
 
 ## Drawbacks
 
